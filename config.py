@@ -68,11 +68,11 @@ INCLUDED_SET_TYPES: frozenset[str] = frozenset()  # leer = alle
 #   Kandidat, wenn er außerhalb [1 - threshold, 1 + threshold] liegt
 #   UND das neue Niveau über mindestens N Workouts stabil bleibt.
 #
-# Empirisch getuned: ±15% Sprung-Schwelle fängt typische Maschinen-Übersetzungs-
+# Empirisch getuned: ±10% Sprung-Schwelle fängt typische Maschinen-Übersetzungs-
 # Unterschiede gut ab, ohne übliche Tages-Schwankungen zu treffen.
 # Stabilitätsfenster 1: schon ein Folge-Workout im neuen Niveau reicht;
 # Einzelausreißer fängt separat MAD ab.
-STEP_CHANGE_REL_THRESHOLD: float = 0.15  # ±15 % Sprung
+STEP_CHANGE_REL_THRESHOLD: float = 0.10  # ±10 % Sprung
 STEP_CHANGE_STABILITY_WINDOW: int = 1
 STEP_CHANGE_STABILITY_TOLERANCE: float = 0.10  # innerhalb ±10 % als "stabil"
 
@@ -85,6 +85,46 @@ MAD_THRESHOLD: float = 3.0
 # Erst ab dieser Anzahl Trainingstage pro Übung wird Ausreißer-Erkennung aktiv
 # (für sehr kurze Historien gibt es keine sinnvolle Baseline).
 MAD_MIN_POINTS: int = 5
+
+
+# ---------------------------------------------------------------------------
+# Aktivitäts-Filter (Default-Werte für UI-Slider)
+# ---------------------------------------------------------------------------
+# Übungen mit weniger Workouts als hier werden ausgeblendet.
+# Default 1 = alles zeigen; UI-Slider lässt 1..50 zu.
+ACTIVITY_MIN_WORKOUTS_DEFAULT: int = 1
+ACTIVITY_MIN_WORKOUTS_MAX: int = 50
+
+# Wenn die letzte Trainingseinheit einer Übung länger her ist als hier,
+# wird sie ausgeblendet. Default ein großer Wert = quasi unbegrenzt.
+ACTIVITY_MAX_DAYS_SINCE_DEFAULT: int = 3650  # 10 Jahre
+ACTIVITY_MAX_DAYS_SINCE_MAX: int = 3650
+
+
+# ---------------------------------------------------------------------------
+# Steigungs-Berechnung (Ableitungs-View)
+# ---------------------------------------------------------------------------
+# Lineare Regression: gleitendes Fenster von N Trainingstagen pro Übung,
+# Steigung in Prozentpunkten pro Woche umgerechnet.
+SLOPE_REGRESSION_WINDOW_DAYS: int = 14
+
+# Rollierender Mittelwert: %-Punkt-Differenz über N Tage Fenster.
+SLOPE_ROLLING_WINDOW_DAYS: int = 30
+
+
+# ---------------------------------------------------------------------------
+# Ableitungs-Berechnung (Steigung des Fortschritts)
+# ---------------------------------------------------------------------------
+# Fenstergrößen in Tagen für die beiden wählbaren Methoden.
+SLOPE_REGRESSION_WINDOW_DAYS: int = 14   # Lineare Regression über 14 Tage
+SLOPE_ROLLING_WINDOW_DAYS: int = 30      # 30-Tage rollierender Mittelwert
+
+
+# ---------------------------------------------------------------------------
+# Aktivitäts-Filter (verwaiste Übungen ausblenden)
+# ---------------------------------------------------------------------------
+ACTIVITY_MIN_WORKOUTS_DEFAULT: int = 1     # 1 = kein Filter aktiv
+ACTIVITY_MAX_INACTIVE_DAYS_DEFAULT: int = 365 * 3  # Quasi unbegrenzt
 
 
 # ---------------------------------------------------------------------------

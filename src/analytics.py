@@ -18,6 +18,7 @@ import logging
 from dataclasses import dataclass
 from typing import Literal
 
+import numpy as np
 import pandas as pd
 
 from config import EPLEY_MAX_REPS
@@ -115,9 +116,10 @@ def daily_best_1rm(sets_df: pd.DataFrame) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 def build_progress_dataframe(
     sets_df: pd.DataFrame,
-    fill_mode: FillMode = "ffill",
+    fill_mode: FillMode = "linear",
     accepted_step_changes: list[StepChange] | None = None,
-    remove_detected_outliers: bool = False,
+    remove_detected_outliers: bool = True,
+    extend_after_last: bool = False,
 ) -> pd.DataFrame:
     """Erzeugt das Plot-Ready-DataFrame mit lückenloser X-Achse.
 
@@ -140,6 +142,10 @@ def build_progress_dataframe(
             keine Stufenkorrektur.
         remove_detected_outliers: Wenn True, werden per MAD erkannte Ausreißer
             aus der bereinigten Variante entfernt.
+        extend_after_last: Wenn True, wird die Linie nach dem letzten Workout
+            der Übung weiter auf dem letzten Niveau gehalten (Default-pandas-
+            Verhalten von ffill). Wenn False (Default), endet die Linie am
+            letzten echten Trainingstag der jeweiligen Übung.
 
     Returns:
         DataFrame mit Spalten:
@@ -190,6 +196,13 @@ def build_progress_dataframe(
         first_orig = sub_orig_idx["one_rm"].dropna()
         progress_orig = (filled_orig / first_orig.iloc[0]) * 100.0 if not first_orig.empty else filled_orig
 
+        # Trailing-Verhalten: nach dem letzten echten Workout NaN setzen
+        if not extend_after_last and not first_orig.empty:
+            last_workout_date = first_orig.index.max()
+            mask_after = sub_orig_idx.index > last_workout_date
+            filled_orig = filled_orig.mask(mask_after)
+            progress_orig = progress_orig.mask(mask_after)
+
         # ---- Bereinigt: reindex, fill, % (eigener Anker!) ----
         if not sub_clean.empty:
             sub_clean_idx = sub_clean.set_index("date").reindex(full_range)
@@ -201,6 +214,11 @@ def build_progress_dataframe(
                 if not first_clean.empty
                 else filled_clean
             )
+            if not extend_after_last and not first_clean.empty:
+                last_clean_date = first_clean.index.max()
+                mask_after_c = sub_clean_idx.index > last_clean_date
+                filled_clean = filled_clean.mask(mask_after_c)
+                progress_clean = progress_clean.mask(mask_after_c)
         else:
             filled_clean = pd.Series([float("nan")] * len(full_range), index=full_range)
             progress_clean = filled_clean
@@ -354,3 +372,226 @@ def _current_streak(sets_df: pd.DataFrame) -> int:
         else:
             break
     return streak
+
+
+# ---------------------------------------------------------------------------
+# Ableitung / Steigung
+# ---------------------------------------------------------------------------
+SlopeMethod = Literal["regression", "rolling"]
+
+
+def compute_slopes(
+    progress_df: pd.DataFrame,
+    method: SlopeMethod = "regression",
+    window_days: int | None = None,
+    use_clean: bool = False,
+) -> pd.DataFrame:
+    """Berechnet die Steigung des Fortschritts pro Übung über die Zeit.
+
+    Zwei Methoden zur Wahl:
+        - "regression": Lineare Regression über ein gleitendes Fenster
+          (default 14 Tage). Jeder Punkt bekommt die Steigung der Regression
+          über die letzten N Tage. Robuster gegen einzelne Sprünge.
+        - "rolling": Differenz zwischen aktuellem und um N Tage
+          zurückliegenden Wert, geteilt durch N Tage und auf Wochen normiert.
+          Default 30 Tage. Einfacher, glatter.
+
+    Beide Methoden liefern die Steigung in **Prozentpunkten pro Woche**.
+
+    Args:
+        progress_df: Output von `build_progress_dataframe()`.
+        method: Berechnungsmethode.
+        window_days: Fenstergröße in Tagen. None → Default aus config.py.
+        use_clean: Wenn True, wird `progress_pct_clean` verwendet, sonst
+            `progress_pct`. Bei Cleaning-Modus "bereinigt" aktiv setzen.
+
+    Returns:
+        DataFrame mit Spalten: date, exercise_title, slope_pp_per_week.
+        Eine Zeile pro (Tag, Übung). NaN an Tagen, an denen die Methode
+        keine Steigung berechnen kann (z.B. Anfang der Reihe, oder
+        Übungen mit nur einem Datenpunkt).
+    """
+    from config import SLOPE_REGRESSION_WINDOW_DAYS, SLOPE_ROLLING_WINDOW_DAYS
+
+    if progress_df.empty:
+        return pd.DataFrame(columns=["date", "exercise_title", "slope_pp_per_week"])
+
+    if window_days is None:
+        window_days = (
+            SLOPE_REGRESSION_WINDOW_DAYS
+            if method == "regression"
+            else SLOPE_ROLLING_WINDOW_DAYS
+        )
+
+    value_col = "progress_pct_clean" if use_clean else "progress_pct"
+    if value_col not in progress_df.columns:
+        value_col = "progress_pct"
+
+    pieces: list[pd.DataFrame] = []
+    for exercise, sub in progress_df.groupby("exercise_title", sort=False):
+        sub = sub.sort_values("date").reset_index(drop=True)
+        values = sub[value_col].to_numpy()
+        n = len(sub)
+
+        if method == "regression":
+            slopes = _rolling_regression_slope(values, window=window_days)
+        elif method == "rolling":
+            slopes = _rolling_diff_slope(values, window=window_days)
+        else:
+            raise ValueError(f"Unbekannte Slope-Methode: {method}")
+
+        # Steigung in Prozentpunkten pro Tag → mal 7 = pro Woche
+        slopes_per_week = slopes * 7.0
+
+        pieces.append(
+            pd.DataFrame(
+                {
+                    "date": sub["date"].values,
+                    "exercise_title": exercise,
+                    "slope_pp_per_week": slopes_per_week,
+                }
+            )
+        )
+
+    return pd.concat(pieces, ignore_index=True) if pieces else pd.DataFrame(
+        columns=["date", "exercise_title", "slope_pp_per_week"]
+    )
+
+
+def _rolling_regression_slope(values: np.ndarray, window: int) -> np.ndarray:
+    """Steigung einer linearen Regression über ein gleitendes Fenster.
+
+    Pro Index i wird der lineare Fit über `values[i-window+1 .. i]` gebildet
+    (mit x=0..window-1, also Tagesschritte). Rückgabe ist die Steigung
+    in Y-Einheiten pro Tag. NaN, wenn das Fenster zu wenig gültige Werte hat.
+
+    Args:
+        values: 1D-Array, kann NaN enthalten.
+        window: Fenstergröße in Tagen (= Index-Schritten, da die Reihe
+            täglich reindiziert ist).
+
+    Returns:
+        Array gleicher Länge mit Slopes.
+    """
+    import numpy as np  # noqa: I001 — innerhalb Funktion für Klarheit
+    n = len(values)
+    out = np.full(n, np.nan)
+    if window < 2:
+        return out
+    for i in range(n):
+        lo = max(0, i - window + 1)
+        y = values[lo : i + 1]
+        # Mit NaN-Werten umgehen: rauswerfen
+        valid = ~np.isnan(y)
+        if valid.sum() < 2:
+            continue
+        x = np.arange(len(y))[valid]
+        y_valid = y[valid]
+        # polyfit: Steigung = coeffs[0]
+        # Numerisch ok für kleine n; degree=1
+        slope, _intercept = np.polyfit(x, y_valid, 1)
+        out[i] = float(slope)
+    return out
+
+
+def _rolling_diff_slope(values: np.ndarray, window: int) -> np.ndarray:
+    """Steigung als Differenz (aktueller Wert − Wert vor `window` Tagen) / window.
+
+    Args:
+        values: 1D-Array, kann NaN enthalten.
+        window: Anzahl Tage zurück.
+
+    Returns:
+        Array gleicher Länge.
+    """
+    import numpy as np
+    n = len(values)
+    out = np.full(n, np.nan)
+    for i in range(n):
+        if i < window:
+            continue
+        prev = values[i - window]
+        curr = values[i]
+        if np.isnan(prev) or np.isnan(curr):
+            continue
+        out[i] = (curr - prev) / window
+    return out
+
+
+def slope_summary_per_exercise(
+    slopes_df: pd.DataFrame,
+    date_range: tuple[pd.Timestamp, pd.Timestamp] | None = None,
+) -> pd.DataFrame:
+    """Aggregiert Slopes auf einen Wert pro Übung (für Balkendiagramm).
+
+    Args:
+        slopes_df: Output von `compute_slopes()`.
+        date_range: Optionaler Zeitraum (inklusive). None → komplette
+            Historie.
+
+    Returns:
+        DataFrame mit Spalten: exercise_title, mean_slope_pp_per_week,
+        nach Slope absteigend sortiert.
+    """
+    if slopes_df.empty:
+        return pd.DataFrame(columns=["exercise_title", "mean_slope_pp_per_week"])
+
+    df = slopes_df.dropna(subset=["slope_pp_per_week"]).copy()
+    if date_range is not None:
+        start, end = date_range
+        df = df[(df["date"] >= start) & (df["date"] <= end)]
+
+    if df.empty:
+        return pd.DataFrame(columns=["exercise_title", "mean_slope_pp_per_week"])
+
+    summary = (
+        df.groupby("exercise_title", as_index=False)["slope_pp_per_week"]
+        .mean()
+        .rename(columns={"slope_pp_per_week": "mean_slope_pp_per_week"})
+        .sort_values("mean_slope_pp_per_week", ascending=False)
+        .reset_index(drop=True)
+    )
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# Aktivitäts-Filter (verwaiste Übungen)
+# ---------------------------------------------------------------------------
+def filter_active_exercises(
+    sets_df: pd.DataFrame,
+    min_workouts: int = 1,
+    max_inactive_days: int = 365 * 5,
+    today: pd.Timestamp | None = None,
+) -> set[str]:
+    """Bestimmt, welche Übungen "aktiv" sind.
+
+    Eine Übung gilt als aktiv, wenn:
+        - sie mindestens `min_workouts` Mal trainiert wurde, UND
+        - das letzte Training nicht länger als `max_inactive_days` Tage
+          zurückliegt.
+
+    Args:
+        sets_df: Roh-Sets-DataFrame.
+        min_workouts: Mindestanzahl verschiedener Trainingstage.
+        max_inactive_days: Maximal erlaubte Tage seit letztem Workout.
+        today: Referenzdatum (Default: heute). Für Tests injizierbar.
+
+    Returns:
+        Set der Übungs-Titel, die beide Bedingungen erfüllen.
+    """
+    if sets_df.empty:
+        return set()
+
+    today = today or pd.Timestamp.now().normalize()
+
+    # Pro Übung: Anzahl unique Trainingstage + letztes Trainingsdatum
+    per_ex = (
+        sets_df.assign(date=sets_df["start_time"].dt.normalize())
+        .groupby("exercise_title")["date"]
+        .agg(["nunique", "max"])
+        .rename(columns={"nunique": "n_days", "max": "last_day"})
+    )
+
+    days_since = (today - per_ex["last_day"]).dt.days
+    mask = (per_ex["n_days"] >= min_workouts) & (days_since <= max_inactive_days)
+    return set(per_ex[mask].index.tolist())

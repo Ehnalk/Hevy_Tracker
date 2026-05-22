@@ -296,3 +296,241 @@ def build_progress_figure(
         annotation_text="Start (100 %)", annotation_position="bottom right",
     )
     return fig
+
+
+# ---------------------------------------------------------------------------
+# Ableitungs-Visualisierungen
+# ---------------------------------------------------------------------------
+def build_slopes_line_figure(
+    slopes_df: pd.DataFrame,
+    selected_exercises: Iterable[str] | None = None,
+    date_range: tuple[pd.Timestamp, pd.Timestamp] | None = None,
+    method_label: str = "",
+) -> go.Figure:
+    """Linien-Diagramm: Steigung pro Übung über die Zeit.
+
+    Args:
+        slopes_df: Output von `analytics.compute_slopes()`.
+        selected_exercises: Filter.
+        date_range: Filter.
+        method_label: Optionaler Text für den Titel ("Regression 14T", "Rolling 30T").
+
+    Returns:
+        Plotly-Figure.
+    """
+    fig = go.Figure()
+    if slopes_df.empty:
+        return _empty_figure(fig, "Keine Steigungsdaten.")
+
+    df = slopes_df.copy()
+    if selected_exercises is not None:
+        df = df[df["exercise_title"].isin(set(selected_exercises))]
+    if date_range is not None:
+        start, end = date_range
+        df = df[(df["date"] >= start) & (df["date"] <= end)]
+    if df.empty:
+        return _empty_figure(fig, "Im gewählten Zeitraum keine Steigungsdaten.")
+
+    all_exercises = sorted(slopes_df["exercise_title"].unique().tolist())
+
+    for exercise, sub in df.groupby("exercise_title", sort=False):
+        color = color_for_exercise(exercise, ordered_exercises=all_exercises)
+        sub = sub.dropna(subset=["slope_pp_per_week"]).sort_values("date")
+        if sub.empty:
+            continue
+        fig.add_trace(
+            go.Scatter(
+                x=sub["date"],
+                y=sub["slope_pp_per_week"],
+                mode="lines",
+                name=exercise,
+                line=dict(color=color, width=2),
+                hovertemplate=(
+                    f"<b>{exercise}</b><br>"
+                    "Datum: %{x|%Y-%m-%d}<br>"
+                    "Steigung: %{y:+.2f} pp/Woche"
+                    "<extra></extra>"
+                ),
+            )
+        )
+
+    fig.add_hline(
+        y=0, line_dash="dot", line_color="#aaa",
+        annotation_text="Stagnation", annotation_position="bottom right",
+    )
+    title = "Steigung über die Zeit"
+    if method_label:
+        title += f"  ({method_label})"
+    _apply_common_layout(
+        fig, y_title="Steigung (Prozentpunkte / Woche)", title=title
+    )
+    return fig
+
+
+def build_slopes_bar_figure(
+    summary_df: pd.DataFrame,
+    method_label: str = "",
+) -> go.Figure:
+    """Balkenranking: durchschnittliche Steigung pro Übung im Zeitraum.
+
+    Args:
+        summary_df: Output von `analytics.slope_summary_per_exercise()`.
+        method_label: Titel-Suffix.
+
+    Returns:
+        Plotly-Figure mit horizontalen Balken, sortiert nach Slope.
+    """
+    fig = go.Figure()
+    if summary_df.empty:
+        return _empty_figure(fig, "Keine Steigungsdaten.")
+
+    all_exercises = sorted(summary_df["exercise_title"].unique().tolist())
+    colors = [
+        color_for_exercise(e, ordered_exercises=all_exercises)
+        for e in summary_df["exercise_title"]
+    ]
+
+    fig.add_trace(
+        go.Bar(
+            x=summary_df["mean_slope_pp_per_week"],
+            y=summary_df["exercise_title"],
+            orientation="h",
+            marker=dict(color=colors),
+            hovertemplate=(
+                "<b>%{y}</b><br>"
+                "⌀ Steigung: %{x:+.2f} pp/Woche"
+                "<extra></extra>"
+            ),
+        )
+    )
+    fig.add_vline(x=0, line_dash="dot", line_color="#aaa")
+    title = "⌀ Steigung pro Übung im Zeitraum"
+    if method_label:
+        title += f"  ({method_label})"
+    _apply_common_layout(
+        fig,
+        x_title="Steigung (pp/Woche)",
+        y_title="",
+        title=title,
+        showlegend=False,
+    )
+    # Balken-Plot wächst mit Anzahl Übungen — passt Höhe dynamisch an
+    fig.update_layout(height=max(PLOT_HEIGHT_PX, 35 * len(summary_df) + 100))
+    return fig
+
+
+def build_slopes_heatmap_figure(
+    slopes_df: pd.DataFrame,
+    selected_exercises: Iterable[str] | None = None,
+    date_range: tuple[pd.Timestamp, pd.Timestamp] | None = None,
+    method_label: str = "",
+) -> go.Figure:
+    """Heatmap: Übung × Zeit, Farbe = momentane Steigung.
+
+    Args:
+        slopes_df: Output von `compute_slopes()`.
+        selected_exercises: Filter.
+        date_range: Filter.
+        method_label: Titel-Suffix.
+
+    Returns:
+        Plotly-Heatmap mit divergierender Farbskala (rot = Abstieg, grün = Anstieg).
+    """
+    fig = go.Figure()
+    if slopes_df.empty:
+        return _empty_figure(fig, "Keine Steigungsdaten.")
+
+    df = slopes_df.copy()
+    if selected_exercises is not None:
+        df = df[df["exercise_title"].isin(set(selected_exercises))]
+    if date_range is not None:
+        start, end = date_range
+        df = df[(df["date"] >= start) & (df["date"] <= end)]
+    if df.empty:
+        return _empty_figure(fig, "Im gewählten Zeitraum keine Steigungsdaten.")
+
+    # Wide-Format pivotieren für Heatmap
+    pivot = df.pivot_table(
+        index="exercise_title",
+        columns="date",
+        values="slope_pp_per_week",
+        aggfunc="mean",
+    )
+    # Übungen nach durchschnittlicher Steigung sortieren (höchste oben)
+    pivot = pivot.assign(_avg=pivot.mean(axis=1)).sort_values("_avg", ascending=False).drop(columns="_avg")
+
+    # Symmetrische Farbskala um 0 — divergierend
+    max_abs = max(abs(pivot.min().min() or 0), abs(pivot.max().max() or 0), 0.1)
+
+    fig.add_trace(
+        go.Heatmap(
+            z=pivot.values,
+            x=pivot.columns,
+            y=pivot.index,
+            colorscale="RdYlGn",
+            zmid=0,
+            zmin=-max_abs,
+            zmax=max_abs,
+            colorbar=dict(title="pp/Woche"),
+            hovertemplate=(
+                "<b>%{y}</b><br>"
+                "Datum: %{x|%Y-%m-%d}<br>"
+                "Steigung: %{z:+.2f} pp/Woche"
+                "<extra></extra>"
+            ),
+        )
+    )
+    title = "Steigungs-Heatmap"
+    if method_label:
+        title += f"  ({method_label})"
+    _apply_common_layout(fig, x_title="Datum", y_title="", title=title, showlegend=False)
+    fig.update_layout(height=max(PLOT_HEIGHT_PX, 25 * len(pivot) + 100))
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# Helfer
+# ---------------------------------------------------------------------------
+def _empty_figure(fig: go.Figure, message: str) -> go.Figure:
+    """Fügt der Figure eine zentrierte Hinweisnachricht hinzu."""
+    fig.update_layout(
+        template="plotly_white",
+        height=PLOT_HEIGHT_PX,
+        annotations=[
+            dict(
+                text=message,
+                showarrow=False,
+                xref="paper", yref="paper",
+                x=0.5, y=0.5,
+                font=dict(size=14, color="#888"),
+            )
+        ],
+    )
+    return fig
+
+
+def _apply_common_layout(
+    fig: go.Figure,
+    *,
+    x_title: str = "Datum",
+    y_title: str = "",
+    title: str = "",
+    showlegend: bool = True,
+) -> None:
+    """Einheitliches Layout für die Slope-Plots."""
+    fig.update_layout(
+        template="plotly_white",
+        height=PLOT_HEIGHT_PX,
+        margin=dict(l=60, r=30, t=60, b=60),
+        title=dict(text=title, font=dict(size=14)) if title else None,
+        xaxis=dict(title=x_title, showgrid=True, gridcolor="#eee"),
+        yaxis=dict(title=y_title, showgrid=True, gridcolor="#eee", zeroline=False),
+        legend=dict(
+            orientation="v",
+            yanchor="top", y=1.0,
+            xanchor="left", x=1.02,
+            bgcolor="rgba(255,255,255,0.85)",
+        ) if showlegend else dict(),
+        showlegend=showlegend,
+        hovermode="closest",
+    )
