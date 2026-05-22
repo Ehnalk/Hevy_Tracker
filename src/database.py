@@ -1,13 +1,11 @@
 """SQLite-Persistenzschicht für Hevy-Workouts.
 
-Schema (3 Tabellen, normalisiert):
-    workouts(id PK, title, start_time, end_time, created_at, updated_at, …)
-    exercises(workout_id FK, exercise_index, title, exercise_template_id, …)
-    sets(workout_id, exercise_index, set_index, type, weight_kg, reps, …)
+Schema (1 Tabelle):
+    daily_best(date TEXT, exercise_title TEXT, one_rm REAL)
 
-Inserts sind via `ON CONFLICT … DO UPDATE` idempotent — derselbe Sync kann
-gefahrlos mehrfach laufen, und nachträglich editierte Workouts werden
-korrekt überschrieben.
+Die Vorverarbeitung (Epley-1RM-Berechnung, Filterung) geschieht bereits
+beim Schreiben in die DB — nicht erst beim Lesen. Damit enthält die DB
+nur noch die relevanten aggregierten Daten, die die App tatsächlich braucht.
 """
 
 from __future__ import annotations
@@ -21,84 +19,93 @@ from typing import Any
 
 import pandas as pd
 
-from config import DB_PATH
+from config import DB_PATH, EPLEY_MAX_REPS
 
 logger = logging.getLogger(__name__)
 
 
 _SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS workouts (
-    id              TEXT PRIMARY KEY,
-    title           TEXT,
-    description     TEXT,
-    start_time      TEXT NOT NULL,
-    end_time        TEXT,
-    created_at      TEXT,
-    updated_at      TEXT,
-    routine_id      TEXT
+CREATE TABLE IF NOT EXISTS daily_best (
+    date            TEXT NOT NULL,   -- ISO 8601 Datum, z.B. "2024-03-15"
+    exercise_title  TEXT NOT NULL,
+    one_rm          REAL NOT NULL,   -- Tagesbestes Epley-1RM in kg
+    PRIMARY KEY (date, exercise_title)
 );
 
-CREATE INDEX IF NOT EXISTS idx_workouts_start_time ON workouts(start_time);
-
-CREATE TABLE IF NOT EXISTS exercises (
-    workout_id              TEXT NOT NULL,
-    exercise_index          INTEGER NOT NULL,
-    title                   TEXT NOT NULL,
-    exercise_template_id    TEXT,
-    notes                   TEXT,
-    superset_id             INTEGER,
-    PRIMARY KEY (workout_id, exercise_index),
-    FOREIGN KEY (workout_id) REFERENCES workouts(id) ON DELETE CASCADE
-);
-
-CREATE INDEX IF NOT EXISTS idx_exercises_title ON exercises(title);
-CREATE INDEX IF NOT EXISTS idx_exercises_template ON exercises(exercise_template_id);
-
-CREATE TABLE IF NOT EXISTS sets (
-    workout_id          TEXT NOT NULL,
-    exercise_index      INTEGER NOT NULL,
-    set_index           INTEGER NOT NULL,
-    type                TEXT,
-    weight_kg           REAL,
-    reps                INTEGER,
-    distance_meters     REAL,
-    duration_seconds    REAL,
-    rpe                 REAL,
-    custom_metric       REAL,
-    PRIMARY KEY (workout_id, exercise_index, set_index),
-    FOREIGN KEY (workout_id, exercise_index)
-        REFERENCES exercises(workout_id, exercise_index) ON DELETE CASCADE
-);
+CREATE INDEX IF NOT EXISTS idx_daily_best_date ON daily_best(date);
+CREATE INDEX IF NOT EXISTS idx_daily_best_exercise ON daily_best(exercise_title);
 """
 
 
+def _compute_epley(weight_kg: float, reps: int) -> float:
+    """Epley-Formel: 1RM = weight * (1 + reps/30)."""
+    return weight_kg * (1.0 + reps / 30.0)
+
+
+def _extract_daily_best(workout: dict[str, Any]) -> dict[tuple[str, str], float]:
+    """Berechnet das Tagesbeste Epley-1RM aus einem Workout-Dict.
+
+    Filtert dabei direkt:
+    - Übungen ohne Sets
+    - Sets ohne weight_kg oder reps
+    - Sets mit weight_kg <= 0 oder reps <= 0
+    - Sets mit reps > EPLEY_MAX_REPS (Epley unzuverlässig)
+
+    Returns:
+        Dict mit (date_iso, exercise_title) → bestes 1RM des Tages.
+    """
+    start_time = workout.get("start_time", "")
+    if not start_time:
+        return {}
+
+    # Nur das Datum (YYYY-MM-DD), Uhrzeit irrelevant
+    date_iso = start_time[:10]
+
+    best: dict[tuple[str, str], float] = {}
+
+    for exercise in workout.get("exercises", []):
+        title = exercise.get("title", "").strip()
+        if not title:
+            continue
+
+        key = (date_iso, title)
+        for s in exercise.get("sets", []):
+            weight = s.get("weight_kg")
+            reps = s.get("reps")
+
+            # Filterkriterien
+            if weight is None or reps is None:
+                continue
+            if not isinstance(weight, (int, float)) or not isinstance(reps, int):
+                continue
+            if weight <= 0 or reps <= 0:
+                continue
+            if reps > EPLEY_MAX_REPS:
+                continue
+
+            one_rm = _compute_epley(float(weight), int(reps))
+            if key not in best or one_rm > best[key]:
+                best[key] = one_rm
+
+    return best
+
+
 class Database:
-    """Schmaler Wrapper um eine SQLite-Datei.
+    """Schmaler Wrapper um eine SQLite-Datei mit vorverarbeiteten 1RM-Daten.
 
     Attributes:
         path: Pfad zur DB-Datei.
     """
 
     def __init__(self, path: Path = DB_PATH) -> None:
-        """Stellt sicher, dass Verzeichnis & Schema existieren.
-
-        Args:
-            path: Pfad zur SQLite-Datei. Übergeordnetes Verzeichnis wird
-                bei Bedarf angelegt.
-        """
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
-    # ------------------------------------------------------------------
-    # Verbindungsmanagement
-    # ------------------------------------------------------------------
     @contextmanager
     def _connect(self) -> Any:
-        """Context-Manager: liefert eine Connection mit Foreign Keys aktiviert."""
         conn = sqlite3.connect(self.path)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON;")
         try:
             yield conn
             conn.commit()
@@ -109,7 +116,6 @@ class Database:
             conn.close()
 
     def _init_schema(self) -> None:
-        """Legt Tabellen idempotent an."""
         with self._connect() as conn:
             conn.executescript(_SCHEMA_SQL)
         logger.debug("DB-Schema initialisiert: %s", self.path)
@@ -117,153 +123,72 @@ class Database:
     # ------------------------------------------------------------------
     # Lesen
     # ------------------------------------------------------------------
-    def get_known_workout_ids(self) -> set[str]:
-        """Liefert alle bereits gespeicherten Workout-IDs.
+    def get_known_dates_exercises(self) -> set[tuple[str, str]]:
+        """Liefert alle bereits gespeicherten (date, exercise_title)-Paare.
 
-        Returns:
-            Set von Workout-IDs (Strings).
+        Wird für den inkrementellen Sync verwendet: ein Workout-Datum,
+        das bereits vollständig in der DB ist, muss nicht neu verarbeitet werden.
         """
         with self._connect() as conn:
-            rows = conn.execute("SELECT id FROM workouts").fetchall()
-        return {row["id"] for row in rows}
+            rows = conn.execute(
+                "SELECT DISTINCT date FROM daily_best"
+            ).fetchall()
+        return {row["date"] for row in rows}
 
-    def get_workout_count(self) -> int:
-        """Anzahl gespeicherter Workouts."""
+    def get_known_dates(self) -> set[str]:
+        """Liefert alle Daten (YYYY-MM-DD), zu denen bereits Einträge existieren."""
         with self._connect() as conn:
-            row = conn.execute("SELECT COUNT(*) AS c FROM workouts").fetchone()
+            rows = conn.execute("SELECT DISTINCT date FROM daily_best").fetchall()
+        return {row["date"] for row in rows}
+
+    def get_entry_count(self) -> int:
+        """Anzahl gespeicherter (date, exercise)-Einträge."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) AS c FROM daily_best").fetchone()
         return int(row["c"])
 
-    def load_sets_dataframe(self) -> pd.DataFrame:
-        """Lädt alle Sets samt Übungs- und Workout-Metadaten als DataFrame.
+    def load_daily_best_dataframe(self) -> pd.DataFrame:
+        """Lädt alle vorverarbeiteten Tagesbest-1RM-Daten als DataFrame.
 
         Returns:
-            DataFrame mit Spalten:
-                workout_id, start_time (datetime64), title (Workout-Titel),
-                exercise_title, exercise_template_id,
-                set_index, set_type, weight_kg, reps, rpe.
-            Leerer DataFrame mit korrekten Spalten, falls keine Daten da sind.
+            DataFrame mit Spalten: date (datetime64), exercise_title, one_rm.
+            Leer (mit korrekten Spalten) falls keine Daten vorhanden.
         """
-        query = """
-            SELECT
-                w.id            AS workout_id,
-                w.start_time    AS start_time,
-                w.title         AS workout_title,
-                e.title         AS exercise_title,
-                e.exercise_template_id,
-                s.set_index,
-                s.type          AS set_type,
-                s.weight_kg,
-                s.reps,
-                s.rpe
-            FROM sets s
-            JOIN exercises e USING (workout_id, exercise_index)
-            JOIN workouts w ON w.id = s.workout_id
-            ORDER BY w.start_time ASC, e.exercise_index, s.set_index
-        """
+        query = "SELECT date, exercise_title, one_rm FROM daily_best ORDER BY date ASC"
         with self._connect() as conn:
-            df = pd.read_sql_query(query, conn, parse_dates=["start_time"])
-
-        # Hevy liefert Timestamps mit Timezone-Suffix (z.B. "+00:00").
-        # Wir konvertieren alles auf tz-naiv (in UTC), damit Vergleiche mit
-        # tz-naiven Timestamps aus dem DatePicker problemlos funktionieren.
-        if not df.empty and df["start_time"].dt.tz is not None:
-            df["start_time"] = df["start_time"].dt.tz_convert("UTC").dt.tz_localize(None)
+            df = pd.read_sql_query(query, conn, parse_dates=["date"])
         return df
 
     # ------------------------------------------------------------------
-    # Schreiben (Upsert)
+    # Schreiben
     # ------------------------------------------------------------------
     def upsert_workouts(self, workouts: Iterable[dict[str, Any]]) -> int:
-        """Schreibt Workouts samt Exercises und Sets in die DB.
+        """Verarbeitet Workouts und schreibt nur die aggregierten 1RM-Werte.
 
-        Idempotent: bestehende Datensätze werden via ON CONFLICT überschrieben.
-        Beim Update eines Workouts werden alle zugehörigen Exercises und Sets
-        zuerst gelöscht und neu geschrieben — so können sich Set-Zahlen
-        ändern, ohne dass alte Sets als Karteileichen zurückbleiben.
+        Für jedes Workout wird pro (Datum, Übung) das beste Epley-1RM
+        berechnet und in `daily_best` gespeichert. Bei Konflikten
+        (selbes Datum + Übung schon vorhanden) wird der höhere Wert behalten.
 
         Args:
             workouts: Iterable von Workout-Dicts (API-Rohform).
 
         Returns:
-            Anzahl tatsächlich verarbeiteter Workouts.
+            Anzahl verarbeiteter Workouts.
         """
         count = 0
         with self._connect() as conn:
-            for w in workouts:
-                workout_id = w["id"]
-
-                # Workout-Zeile selbst (UPSERT)
-                conn.execute(
-                    """
-                    INSERT INTO workouts
-                        (id, title, description, start_time, end_time,
-                         created_at, updated_at, routine_id)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(id) DO UPDATE SET
-                        title = excluded.title,
-                        description = excluded.description,
-                        start_time = excluded.start_time,
-                        end_time = excluded.end_time,
-                        created_at = excluded.created_at,
-                        updated_at = excluded.updated_at,
-                        routine_id = excluded.routine_id
-                    """,
-                    (
-                        workout_id,
-                        w.get("title"),
-                        w.get("description"),
-                        w.get("start_time"),
-                        w.get("end_time"),
-                        w.get("created_at"),
-                        w.get("updated_at"),
-                        w.get("routine_id"),
-                    ),
-                )
-
-                # Kinder neu schreiben (CASCADE löscht auch sets)
-                conn.execute("DELETE FROM exercises WHERE workout_id = ?", (workout_id,))
-
-                for ex in w.get("exercises", []):
-                    ex_index = ex["index"]
+            for workout in workouts:
+                daily = _extract_daily_best(workout)
+                for (date_iso, title), one_rm in daily.items():
                     conn.execute(
                         """
-                        INSERT INTO exercises
-                            (workout_id, exercise_index, title,
-                             exercise_template_id, notes, superset_id)
-                        VALUES (?, ?, ?, ?, ?, ?)
+                        INSERT INTO daily_best (date, exercise_title, one_rm)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(date, exercise_title) DO UPDATE SET
+                            one_rm = MAX(one_rm, excluded.one_rm)
                         """,
-                        (
-                            workout_id,
-                            ex_index,
-                            ex.get("title", ""),
-                            ex.get("exercise_template_id"),
-                            ex.get("notes"),
-                            ex.get("superset_id"),
-                        ),
+                        (date_iso, title, one_rm),
                     )
-
-                    for s in ex.get("sets", []):
-                        conn.execute(
-                            """
-                            INSERT INTO sets
-                                (workout_id, exercise_index, set_index, type,
-                                 weight_kg, reps, distance_meters,
-                                 duration_seconds, rpe, custom_metric)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                workout_id,
-                                ex_index,
-                                s.get("index"),
-                                s.get("type"),
-                                s.get("weight_kg"),
-                                s.get("reps"),
-                                s.get("distance_meters"),
-                                s.get("duration_seconds"),
-                                s.get("rpe"),
-                                s.get("custom_metric"),
-                            ),
-                        )
                 count += 1
-        logger.info("Upsert abgeschlossen: %d Workouts geschrieben.", count)
+        logger.info("Upsert abgeschlossen: %d Workouts verarbeitet.", count)
         return count
